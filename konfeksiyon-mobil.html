@@ -813,11 +813,14 @@ function ortakDepoDuzeltHesapla(giris, sevk, baslangicMs, yeni) {
  *  metre ya da kg ARTI olan satır GİRİŞtir (boyahaneden dönen ham mal — "iade"): katkısı EKSİ → sevk edilen düşer, kalan geri artar
  *  (ortakDepoKalan `mt − sevk.mt`). Değer yine mutlak; adet (cuval_sayisi) çıkışta da ARTI yazıldığından YÖN metre / kg işaretinden okunur.
  *  Bugünkü veride artı [DD_V2] satırı yok (18.11 canlı okuma) → eski sayılar değişmez. Net sevk eksiye düşebilir (iade > çıkış); kalan
- *  hesabı bunu aynen alır (SQL gibi — kırpma yalnız kalanda `greatest(0, …)`). */
+ *  hesabı bunu aynen alır (SQL gibi — kırpma yalnız kalanda `greatest(0, …)`).
+ *  BOYALI SATIR (Boyahane E3b, SQL 31/3): notunda [DD_BOYALI] olan satır ham deftere GİRMEZ — boyalı kumaş ayrı kovada (ortakDepoBoyaliTopla).
+ *  Notlar seçilmeden okuyan sorgu aynı süzgeci sunucuda koyar (not like %[DD_BOYALI]%); notsuz satır bugünkü gibi sayılır. */
 function ortakDepoDefterTopla(rows) {
     const m = new Map();
     (rows || []).forEach((r) => {
         if (!r) return;
+        if (r.notlar != null && String(r.notlar).indexOf(ortakDepoBoyaliEtiket()) >= 0) return;   /* boyalı satır ham defterde değil */
         const ki = parseInt(r.kalem_idx, 10);
         if (r.siparis_id == null || !Number.isFinite(ki)) return;
         const k = String(r.siparis_id) + '|' + ki;
@@ -828,6 +831,76 @@ function ortakDepoDefterTopla(rows) {
         t.kg += isaret * Math.abs(kgV);
         t.ad += isaret * Math.abs(parseInt(r.cuval_sayisi, 10) || 0);
         m.set(k, t);
+    });
+    return m;
+}
+
+/* ── Dokuma Depo boyalı kumaş (Boyahane E3b, 10.12.2026) ─────────────────
+   Boyahaneden boyalı dönen kumaş Dokuma Depo'ya ham kumaştan AYRI girer: defter satırında [DD_V2] + [DD_BOYALI] + [BOYA_IS:n] +
+   [PARTI:p] ([K2] = 2. kalite). "Boyalı kova" = sipariş + kalem + boya işi + parti + kalite. SQL v_dokuma_depo_boyali (31/3) AYNI kural. */
+
+/** Boyalı depo satırı etiketi. */
+function ortakDepoBoyaliEtiket() { return '[DD_BOYALI]'; }
+
+/** Kovanın parça sırası TEK tanım (SQL kilit anahtarıyla aynı): BI<iş>|<parti>|K1 ya da K2. */
+function ortakDepoBoyaliKovaEki(isId, parti, k2) {
+    return 'BI' + (isId == null ? '' : isId) + '|' + (parti == null ? '' : parti) + '|' + (k2 ? 'K2' : 'K1');
+}
+/** Kova anahtarı — TEK tanım. */
+function ortakDepoBoyaliAnahtar(sid, ki, isId, parti, k2) {
+    return String(sid) + '|' + ki + '|' + ortakDepoBoyaliKovaEki(isId, parti, k2);
+}
+
+/** Satır notundan boyalı kova bilgisi: { isId, parti, k2 } — boyalı satır değilse null. Parti HAM okunur (düzeltme yalnız SQL kapısında). */
+function ortakDepoBoyaliOku(notlar) {
+    const s = String(notlar == null ? '' : notlar);
+    if (s.indexOf(ortakDepoBoyaliEtiket()) < 0) return null;
+    const is = /\[BOYA_IS:(\d+)\]/.exec(s), parti = /\[PARTI:([^\]]*)\]/.exec(s);
+    return { isId: is ? Number(is[1]) : null, parti: parti ? parti[1] : '', k2: s.indexOf('[K2]') >= 0 };
+}
+
+/** Boyalı satırlardan kova toplamları: Map(anahtar → { sid, ki, isId, parti, k2, giren{mt,kg,top}, cikan{…}, kalan{…}, son, firma, renk }).
+ *  Satır: { id, siparis_id, kalem_idx, miktar_mt, miktar_kg, top_sayisi, notlar, firma, kumas_rengi, created_at }.
+ *  Yön metre / kg işaretinden (artı = GİRİŞ). kalan HAM (eksi olabilir; yalnız gösterimde 0'a kırpılır).
+ *  firma / renk / son = kovanın en son satırından (created_at, eşitse id). */
+function ortakDepoBoyaliTopla(rows) {
+    const m = new Map();
+    const boyahaneli = new Set();
+    const y3 = (v) => Math.round(v * 1000) / 1000;
+    const sirali = (rows || []).filter(Boolean).sort((a, b) => {
+        const x = String(a.created_at || ''), y = String(b.created_at || '');
+        if (x !== y) return x < y ? -1 : 1;
+        const i = String(a.id || ''), j = String(b.id || '');
+        return i < j ? -1 : (i > j ? 1 : 0);
+    });
+    sirali.forEach((r) => {
+        const boya = ortakDepoBoyaliOku(r.notlar);
+        if (!boya || String(r.notlar).indexOf(ortakDepoSevkEtiket()) < 0) return;
+        const ki = parseInt(r.kalem_idx, 10);
+        if (r.siparis_id == null || !Number.isFinite(ki)) return;
+        const k = ortakDepoBoyaliAnahtar(r.siparis_id, ki, boya.isId, boya.parti, boya.k2);
+        let t = m.get(k);
+        if (!t) {
+            m.set(k, t = { sid: String(r.siparis_id), ki, isId: boya.isId, parti: boya.parti, k2: boya.k2,
+                giren: { mt: 0, kg: 0, top: 0 }, cikan: { mt: 0, kg: 0, top: 0 }, kalan: { mt: 0, kg: 0, top: 0 }, son: '', firma: null, renk: null });
+        }
+        const mt = parseFloat(r.miktar_mt) || 0, kg = parseFloat(r.miktar_kg) || 0;
+        const taraf = (mt > 0 || kg > 0) ? t.giren : t.cikan;
+        taraf.mt = y3(taraf.mt + Math.abs(mt));
+        taraf.kg = y3(taraf.kg + Math.abs(kg));
+        taraf.top += Math.abs(parseInt(r.top_sayisi, 10) || 0);
+        t.son = r.created_at || t.son;
+        /* firma / renk boyahanenin yazdığı satırların (dönüş / tamir: [BOYA_HAREKET:]) en sonuncusundan, öyle satır yoksa en son satırdan —
+           sevk satırının firma kolonu müşteridir, kovaya geçmez (SQL v_dokuma_depo_boyali ile aynı) */
+        const boyahane = String(r.notlar).indexOf('[BOYA_HAREKET:') >= 0;
+        if (boyahane || !boyahaneli.has(k)) {
+            t.firma = r.firma == null ? null : r.firma;
+            t.renk = r.kumas_rengi == null ? null : r.kumas_rengi;
+        }
+        if (boyahane) boyahaneli.add(k);
+    });
+    m.forEach((t) => {
+        t.kalan = { mt: y3(t.giren.mt - t.cikan.mt), kg: y3(t.giren.kg - t.cikan.kg), top: t.giren.top - t.cikan.top };
     });
     return m;
 }
@@ -978,18 +1051,51 @@ function ortakKesimOnuHesapla(sevkler, kesimler, kumasKalemleri) {
  *  SAYILMAYAN satırda null: Dokuma Depo sevki değil (pipeline), geçici sıfırlanmış, kalemi yok, başlangıç gününden eski.
  *  Dönen: { ki, t, ad, mt, kg, kes, kapali } — t milisaniye (notun ts'i, yoksa created_at), kes = satıra eskiden
  *  işlenmiş kesilen adet, kapali = "✓ Bitti" işareti (kesim_onu_kapali nesnesi) ya da null.
+ *  Boyalı sevk (E3b): notta varsa ek alanlar parti, boyaFirma, k2 (2. kalite) — hesaba girmez, yalnız yazıda.
  *  Kapalı satır bekleyen hesabına GİRMEZ: çağıran onu ortakKesimOnuHesapla'ya vermez, "Kapatılanlar" listesinde tutar. */
 function ortakKesimOnuSevkOku(j, olusturma) {
     if (!j || j.pipeline !== ortakKesimOnuPipeline() || j.gecici_kesim_onu_sifir) return null;
     const ki = parseInt(j.kalem_idx, 10);
     const t = Date.parse(j.ts || olusturma || '') || 0;
     if (!Number.isFinite(ki) || ki < 0 || t < ortakKesimOnuBaslangicMs()) return null;
-    return {
+    const s = {
         ki, t,
         ad: parseInt(j.adet || 0, 10) || 0, mt: parseFloat(j.mt) || 0, kg: parseFloat(j.kg) || 0,
         kes: parseInt(j.kesilen_adet || 0, 10) || 0,
         kapali: j.kesim_onu_kapali || null
     };
+    if (j.parti) s.parti = String(j.parti);
+    if (j.boya_firma) s.boyaFirma = String(j.boya_firma);
+    if (String(j.kalite || '') === '2') s.k2 = true;
+    return s;
+}
+
+/** Kesim önü satırının boyalı yazısı (E3b G1): açık sevklerin boyahanesi ve partileri — "🎨 FIRMA · parti P-12, P-13"; boyalı sevk yoksa ''.
+ *  g = ortakKesimOnuHesapla satırı (g.sevkler). */
+function ortakKesimOnuParti(g) {
+    const firmalar = [], partiler = [];
+    let ikinci = false, boyali = false;
+    ((g && g.sevkler) || []).forEach((s) => {
+        if (!s || !(s.parti || s.boyaFirma || s.k2)) return;
+        boyali = true;
+        if (s.boyaFirma && !firmalar.includes(s.boyaFirma)) firmalar.push(s.boyaFirma);
+        if (s.parti) {
+            const p = s.parti + (s.k2 ? ' (2. kalite)' : '');
+            if (!partiler.includes(p)) partiler.push(p);
+        } else if (s.k2) ikinci = true;
+    });
+    if (!boyali) return '';
+    return '🎨 ' + [firmalar.join(', '), partiler.length ? 'parti ' + partiler.join(', ') : '', ikinci ? '2. kalite' : ''].filter(Boolean).join(' · ');
+}
+
+/** İkinci parti uyarısı (E3b G2): kalemin açık Kesim önü sevklerinde, gönderilenden FARKLI partiler (yoksa boş liste). */
+function ortakKesimOnuPartiFarki(acikSevkler, parti) {
+    const p = String(parti == null ? '' : parti), fark = [];
+    (acikSevkler || []).forEach((s) => {
+        if (!s || !s.parti || s.kapali) return;
+        if (String(s.parti) !== p && !fark.includes(String(s.parti))) fark.push(String(s.parti));
+    });
+    return fark;
 }
 
 /** Kesim satırı (konf_kesim_yikama) kesim girişi sayılır mı: iptal (aktif=false), Devir ve kesimsiz yıkama SAYILMAZ. */
@@ -4712,7 +4818,7 @@ async function kesimOnuSevkleriOku(force){
     const s=ortakKesimOnuSevkOku(j,r.created_at);
     if(!s)return;
     /* "✓ Bitti" ile kapatılan satır hesaba girmez — ayrı listede, geri açmak için */
-    (s.kapali?kapali:l).push({id:r.id,sid:String(r.siparis_id),ki:s.ki,t:s.t,ad:s.ad,mt:s.mt,kg:s.kg,kes:s.kes,j});
+    (s.kapali?kapali:l).push({id:r.id,sid:String(r.siparis_id),ki:s.ki,t:s.t,ad:s.ad,mt:s.mt,kg:s.kg,kes:s.kes,parti:s.parti,boyaFirma:s.boyaFirma,k2:s.k2,j});   /* parti / boyahane / 2. kalite: E3b G1 yazısı */
   });
   _kesimOnu={sevkler:l,kapali,ts:Date.now(),ham:(data||[]).length};
   return l;
@@ -4744,7 +4850,7 @@ function kesimOnuAd(sid,ki,j,kumas){
   const k=parseKalemler(sip||{})[ki]||{};
   j=j||{};
   return{sno:sip?.sno||j.lot_no||('#'+sid),firma:sip?.firma||j.firma||'',
-    etiket:kumas?(ortakKumasAdiEtiket(kumas,kumasTarakEni(kumas.kod))+' · '+((j.kaynak==='BOYAHANE'&&(j.renk||k.renk||j.kalem_renk))||'HAM'))
+    etiket:kumas?(ortakKumasAdiEtiket(kumas,kumasTarakEni(kumas.kod))+' · '+(((j.kaynak==='BOYAHANE'||j.boya_is!=null)&&(j.renk||k.renk||j.kalem_renk))||'HAM'))
       :[k.ad||k.kod||j.kumas_cinsi||'Kalem '+(ki+1),k.renk||j.kalem_renk,k.ebat||k.olcu||j.kalem_ebat].filter(Boolean).join(' · ')};
 }
 /* Kumaş planı kumaşlarının tarak eni (11.11.2026, kullanıcı: "kumaş tarak eni kumaş adının yanında yazsın, karıştırmasın kimse";
@@ -4815,10 +4921,12 @@ function kesimOnuHtml(liste){
       const gunRenk=gun==null?'var(--text3)':(gun>=7?'var(--red)':(gun>=3?'var(--amber)':'var(--text3)'));
       const gelen=[g.gelenAd?say(g.gelenAd)+' ad':'',g.gelenMt?say(g.gelenMt,1)+' m':'',g.gelenKg?say(g.gelenKg,1)+' kg':''].filter(Boolean).join(' · ');
       const kesilen=!g.kesilenAd?'—':say(g.kesilenAd)+' ad'+(g.metreMi&&g.kesilenMt?' ≈ '+say(g.kesilenMt,1)+' m':'')+(g.metreMi&&g.metresizAd?' ('+say(g.metresizAd)+' ad: planda metre yok)':'');
+      const partiYazi=ortakKesimOnuParti(g);   /* boyalı sevk varsa "🎨 FIRMA · parti P-12" (E3b G1, ana programla aynı) */
       return `<div onclick="kesimOnuAra('${esc(sno)}')" style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border);cursor:pointer">
         <div style="flex:1;min-width:0">
           <div style="font-size:12px;font-weight:800;color:var(--text)">${esc(sno)} <span style="font-weight:600;color:var(--text3);font-size:10px">${esc(firma)}</span></div>
-          <div style="font-size:11px;font-weight:700;color:var(--text2);line-height:1.35">${esc(etiket)}</div>
+          <div style="font-size:11px;font-weight:700;color:var(--text2);line-height:1.35">${esc(etiket)}</div>${partiYazi?`
+          <div style="font-size:10px;font-weight:700;color:var(--violet);line-height:1.35">${esc(partiYazi)}</div>`:''}
           <div style="font-size:9.5px;color:var(--text3);margin-top:2px">gelen ${esc(gelen||'—')} · kesilen ${esc(kesilen)} · <span style="color:${gunRenk};font-weight:700">${gun==null?'':(gun===0?'bugün geldi':gun+' gündür bekliyor')}</span></div>
         </div>
         <div style="text-align:right;flex-shrink:0">
@@ -7122,8 +7230,8 @@ window.addEventListener('offline',()=>{if(karsilamaAcik())karsilamaCiz();});
    surum.json yalnız bu sayfadan YENİ damgalıysa dinlenir (zaman > PANEL_ZAMAN): html yüklenip surum.json unutulunca
    eski surum.json tableti boştayken 10 dk'da bir boşuna yeniden yüklüyordu. Aynı hedef için denemeler seyrekleşir
    (10 dk, 20, 40 … en çok 6 saat) — yeniden yükleme döngüsü üretimi durdurmasın. */
-const PANEL_SURUM='20261127-72eea57a';
-const PANEL_ZAMAN=1795761250;
+const PANEL_SURUM='20261210-8d72c36e';
+const PANEL_ZAMAN=1796906150;
 /** Hangi sayfanın açık olduğu tabletten okunabilsin (karşılama sayfasının altında). */
 function panelSurumYazisi(){
   const t=new Date(document.lastModified||'');
