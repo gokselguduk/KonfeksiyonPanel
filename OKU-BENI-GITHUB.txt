@@ -3,6 +3,12 @@ SIMTEKS KONFEKSİYON PANELİ — GITHUB PAKETİ
 
 Bu klasörün İÇİNDEKİ dosyaları GitHub'a yükleyin (11 dosya — 100 dosya
 sınırının çok altında, web sürükle-bırak sorunsuz çalışır).
+Sürüm: 20261221-02f71d29
+
+Yüklenince tablet 10 dakika içinde (ya da ekranı açılınca) kendini
+yeniler; karşılama sayfasının altında "Sürüm: 20261221-02f71d29" yazar.
+konfeksiyon-panel klasöründeki dosyalar da AYNIDIR (sürüm ikisinde
+de gömülü) — hangisinden yüklerseniz yükleyin sonuç değişmez.
 
 İLK KEZ YAPIYORSANIZ
   1) github.com → New repository (ör. "simteks-konfeksiyon-panel"),
