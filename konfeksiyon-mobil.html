@@ -3930,7 +3930,7 @@ function konfKyKesimsizMi(r){return ortakKesimKesimsizMi(r?.kaynak);}
 /* ESKİ KAYIT DEVRİ — 20.10.2026 KAPATILDI (ana programla birlikte; kullanıcı: "devir kayıtları doğru olan sayıları
    bozuyor"). Her girişten önce sayaç − tablo farkını tabloya yazıyordu; sayaçtaki şişme böylece kalıcı oluyordu.
    Artık devir yazılmaz; eski devir satırları okunur ama yıkama listesine girmez (yikamaHazirGrupla) ve kalite
-   dönüşü onlara dokunmaz (konfYikamadanDus). */
+   dönüşü onlara dokunmaz (konfKaliteKapiYaz). */
 const KONF_KY_DEVIR=ortakKesimKaynakDevir();   /* ORTAK sabit (ana programla aynı fonksiyon) — yalnız okuma */
 function konfKyDevirMi(r){return ortakKesimDevirMi(r?.kaynak);}
 async function yikamaKesimsizSatirAl(bilgi,user){
@@ -4167,52 +4167,55 @@ async function konfKyInsert(payload,opts){
   /* 1c (22.12.2026): tek yazma kapısı erp_konf_yaz (38 yapiKonfTekYaz) — satır aynı, denetim + iz kapıda */
   return await yapiKonfTekYaz('KONF_PANEL',{tur:'ky_ekle',satir:row});
 }
-/* Kalite girilen adedi "yikamada olan" maldan duser — masaustundeki
-   konfYikamadanDus ile ayni kural. Kalite yapilan mal yikamadan donmus
-   demektir; donusu ayrica saydirmamak icin kalite girisi belirler.
-   En eski sevkten baslayarak tuketir, yikamada olandan fazlasini dusmez. */
-async function konfYikamadanDus(siparisId,kalemIdx,adet,opts){
-  let kalan=Math.max(0,parseInt(adet,10)||0);
-  if(!siparisId||kalan<=0)return 0;
+/* KALİTE + YIKAMADAN DÜŞÜM TEK İŞLEMDE (1c, 22.12.2026; kapı erp_konf_yaz). Kalite kaydı ile "yıkamadan döndü" sayaçları AYNI
+   kapı çağrısında: biri yazılamazsa hiçbiri yazılmaz. Düşüm kuralı (eski konfYikamadanDus'un yerine, tek kopya: son 90 gün, rota YIKAMA, devir hariç,
+   en eski kesimden; yıkamada olandan fazlası düşülmez). Arada başka cihaz yazdıysa ('cakisma') satırlar taze okunup yeniden kurulur.
+   Bağlantı yoksa kalite kaydı bekleyen kuyruğa (akisEkle gibi), düşüm yapılmaz. Ret → Error (akisEkle gibi). Dönüş: düşülen adet. */
+async function konfKaliteKapiYaz(siparisId,satirHam,kalemIdx,adet,kaynak,etiket){
+  const{satir,gid}=akisGidEkle(satirHam);
+  let istek=Math.max(0,parseInt(adet,10)||0);
   const ki=parseInt(kalemIdx,10);
-  const bas=new Date(Date.now()-90*24*3600000).toISOString();
-  let rows=[];
-  try{
-    const{data,error}=await sb.from(KONF_KY_TABLO)
-      .select("id,created_at,kesim_ts,kalem_idx,yikama_sevk_adet,yikama_gelen_adet,aktif,rota,kaynak")
-      .eq("siparis_id",siparisId).gte("created_at",bas).limit(200);
-    if(error)return 0;
-    rows=data||[];
-  }catch(e){return 0;}
-  const adaylar=rows.filter(r=>{
-    if(r.aktif===false)return false;
-    if(konfKyDevirMi(r))return false; // devir satırı tüketilmez (20.10.2026: tarihi sipariş açılışı olduğu için hep önce alınıyordu)
-    if(String(r.rota||"YIKAMA").toUpperCase()!=="YIKAMA")return false;
-    if(Number.isFinite(ki)&&ki>=0&&Number(r.kalem_idx)!==ki)return false;
-    return (parseInt(r.yikama_sevk_adet,10)||0)>(parseInt(r.yikama_gelen_adet,10)||0);
-  }).sort((a,b)=>new Date(a.kesim_ts||a.created_at||0)-new Date(b.kesim_ts||b.created_at||0));
-  let dusen=0;
-  const user=(opts&&opts.user)||currentUser?.display_name||currentUser?.username||"Sistem";
-  for(const r of adaylar){
-    if(kalan<=0)break;
-    let al=0;
-    try{
-      await konfKySayacYaz(r.id,cur=>{
-        const sevk=parseInt(cur.yikama_sevk_adet,10)||0;
-        const gel=parseInt(cur.yikama_gelen_adet,10)||0;
-        al=Math.min(sevk-gel,kalan);
-        if(al<=0)return null;
-        const yeniGel=gel+al;
-        return{
-          yikama_gelen_adet:yeniGel,
-          durum:yeniGel>=sevk?"KALITE_BEKLIYOR":"YIKAMA_KISMEN",
-          notlar:JSON.stringify({son_kalite_donus:{adet:al,user,ts:new Date().toISOString(),kaynak:(opts&&opts.kaynak)||"PANEL_KALITE"}})
-        };
-      },r);
-      if(al>0){dusen+=al;kalan-=al;}
-    }catch(e){}
+  const user=currentUser?.display_name||currentUser?.username||"Sistem";
+  if(gid&&await akisGidVarMi(satir,gid).catch(()=>false))return 0;
+  for(let deneme=0;deneme<5;deneme++){
+    let adaylar=[];
+    if(istek>0&&siparisId){
+      const bas=new Date(Date.now()-90*24*3600000).toISOString();
+      const{data,error}=await sb.from(KONF_KY_TABLO)
+        .select("id,created_at,kesim_ts,kalem_idx,yikama_sevk_adet,yikama_gelen_adet,aktif,rota,kaynak")
+        .eq("siparis_id",siparisId).gte("created_at",bas).limit(200);
+      if(!error)adaylar=(data||[]).filter(r=>r.aktif!==false&&!konfKyDevirMi(r)
+        &&String(r.rota||"YIKAMA").toUpperCase()==="YIKAMA"
+        &&!(Number.isFinite(ki)&&ki>=0&&Number(r.kalem_idx)!==ki)
+        &&(parseInt(r.yikama_sevk_adet,10)||0)>(parseInt(r.yikama_gelen_adet,10)||0))
+        .sort((a,b)=>new Date(a.kesim_ts||a.created_at||0)-new Date(b.kesim_ts||b.created_at||0));
+    }
+    const islemler=[{tur:'akis_ekle',satir}];
+    let kalan=istek,dusen=0;
+    for(const r of adaylar){
+      if(kalan<=0)break;
+      const sevk=parseInt(r.yikama_sevk_adet,10)||0,gel=parseInt(r.yikama_gelen_adet,10)||0;
+      const al=Math.min(sevk-gel,kalan);
+      if(al<=0)continue;
+      const yeniGel=gel+al;
+      islemler.push({tur:'ky_guncelle',id:r.id,gordugu:{yikama_gelen_adet:gel},yama:{
+        yikama_gelen_adet:yeniGel,durum:yeniGel>=sevk?"KALITE_BEKLIYOR":"YIKAMA_KISMEN",
+        notlar:JSON.stringify({son_kalite_donus:{adet:al,user,ts:new Date().toISOString(),kaynak:kaynak||"PANEL_KALITE"}})}});
+      kalan-=al;dusen+=al;
+    }
+    const c=await yapiKonfYaz('KONF_PANEL',islemler,gid&&islemler.length===1?{gid}:{});
+    if(c.ok){
+      konfKaliteSiparisTazele([satir.siparis_id]).catch(()=>{});
+      return dusen;
+    }
+    if(c.err==='cakisma')continue;   /* hiçbir şey yazılmadı — taze okuyup yeniden kur */
+    if(gid&&c.err==='ag'){
+      bekleyenAkisYaz([...bekleyenAkislar().filter(x=>x.gid!==gid),{gid,etiket:etiket||satir.islem,satir,ts:Date.now()}]);
+      return 0;
+    }
+    throw new Error((etiket?etiket+': ':'')+c.hata);
   }
-  return dusen;
+  throw new Error((etiket?etiket+': ':'')+'kayıt başka bir cihazdan sürekli değişiyor — birkaç saniye sonra tekrar deneyin');
 }
 
 async function konfKyUpdate(id,patch){
@@ -4459,14 +4462,10 @@ async function panelKaliteYaz(siparisId,kalemIdx,adetler,kaynak,opts){
     kaynak:kaynak||'urun_ara',kalem_idx:kalemIdx,
     ikiz_onaylandi:ikizIz||undefined
   });
-  await akisEkle({siparis_id:coerceSiparisIdForDb(siparisId),islem:'KALİTE KONTROL',kalem_ad:kalemAdi,miktar:ek.kk_gecen,notlar},'Kalite kaydı');
+  /* 1c: kalite kaydı + "yıkamadan döndü" tek kapı çağrısında */
+  const yikDus=await konfKaliteKapiYaz(siparisId,{siparis_id:coerceSiparisIdForDb(siparisId),islem:'KALİTE KONTROL',kalem_ad:kalemAdi,miktar:ek.kk_gecen,notlar},kalemIdx,ek.kk_gecen,'PANEL_KALITE','Kalite kaydı');
   logTumData=[];
-  let yikDus=0;
-  if(ek.kk_gecen>0){
-    try{ yikDus=await konfYikamadanDus(siparisId,kalemIdx,ek.kk_gecen,{kaynak:'PANEL_KALITE'}); }
-    catch(e){ console.warn('panel kalite -> yikamadan dusum',e); }
-    if(yikDus>0){ try{ await konfKyYukle(true); }catch(e){} }
-  }
+  if(yikDus>0){ try{ await konfKyYukle(true); }catch(e){} }
   return yikDus;
 }
 
@@ -4503,19 +4502,15 @@ async function panelIkiKaliteYaz(siparisId,kalemIdx,sebep,adet){
   kd.kesim_toplam=tK;kd.dikim_toplam=tD;kd.kk_gecen=tKK;kd.kalite_toplam=tKK+tH;kd.koli_toplam=tKol;kd.hatali_toplam=tH;
   await sbKdSet(siparisId,'KD_KONFEKSIYON',kd);
   const kullanici=currentUser?.display_name||currentUser?.username||'—';
-  await akisEkle({
+  /* 1c: 2. kalite kaydı + "yıkamadan döndü" (yalnız artı girişte) tek kapı çağrısında */
+  const yikDus=await konfKaliteKapiYaz(siparisId,{
     siparis_id:coerceSiparisIdForDb(siparisId),islem:'KALITE_HATALI',kalem_ad:kalemAdi,miktar:adet,
     notlar:JSON.stringify({kullanici,user:kullanici,urun_ad:kalem.ad||kalem.kod||'',renk:kalem.renk||'',ebat:kalem.ebat||kalem.olcu||'',
       siparis_adet:n(kalem.miktar),birim:kalemBirimEtiket(kalem),kalem_idx:kalemIdx,iki_kalite:adet,tamir:0,imha:0,sebep,
       kaynak:'KONF_PANEL',ts:new Date().toISOString(),note:`2. kalite (${sebepAd}) ${adet>0?'+':''}${adet}`})
-  },'2. kalite kaydı');
+  },kalemIdx,adet>0?adet:0,'PANEL_IKI_KALITE','2. kalite kaydı');
   logTumData=[];
-  let yikDus=0;
-  if(adet>0){
-    try{ yikDus=await konfYikamadanDus(siparisId,kalemIdx,adet,{kaynak:'PANEL_IKI_KALITE'}); }
-    catch(e){ console.warn('panel 2. kalite -> yikamadan dusum',e); }
-    if(yikDus>0){ try{ await konfKyYukle(true); }catch(e){} }
-  }
+  if(yikDus>0){ try{ await konfKyYukle(true); }catch(e){} }
   return yikDus;
 }
 async function urunAraIkiKaliteKaydet(btn,siparisId,kalemIdx){
@@ -7156,8 +7151,8 @@ window.addEventListener('offline',()=>{if(karsilamaAcik())karsilamaCiz();});
    surum.json yalnız bu sayfadan YENİ damgalıysa dinlenir (zaman > PANEL_ZAMAN): html yüklenip surum.json unutulunca
    eski surum.json tableti boştayken 10 dk'da bir boşuna yeniden yüklüyordu. Aynı hedef için denemeler seyrekleşir
    (10 dk, 20, 40 … en çok 6 saat) — yeniden yükleme döngüsü üretimi durdurmasın. */
-const PANEL_SURUM='20261222-a6cb5dcc';
-const PANEL_ZAMAN=1797929293;
+const PANEL_SURUM='20261222-ae396336';
+const PANEL_ZAMAN=1797930802;
 /** Hangi sayfanın açık olduğu tabletten okunabilsin (karşılama sayfasının altında). */
 function panelSurumYazisi(){
   const t=new Date(document.lastModified||'');
